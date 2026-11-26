@@ -1,0 +1,495 @@
+import 'dart:io';
+import 'dart:ui' as ui;
+
+import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
+import 'package:flutter_map/flutter_map.dart';
+import 'package:google_fonts/google_fonts.dart';
+import 'package:latlong2/latlong.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:share_plus/share_plus.dart';
+
+import '../components/button/wide_button.dart';
+import '../components/map_overlay.dart';
+import '../components/notification.dart';
+import '../data/models/ride.dart';
+import '../data/repositories/ride_repository.dart';
+import '../models/ride_models.dart';
+import '../service/map_config.dart';
+import '../service/route_service.dart';
+import '../theme/app_colors.dart';
+
+/// Define quais ações aparecem na tela de detalhes conforme o fluxo de origem.
+enum RideDetailsMode {
+  /// Oferta disponível (seleção de endereço): solicitar + cancelar + aviso.
+  offer,
+
+  /// Solicitação pendente (histórico "Solicitadas"): só cancelar + aviso.
+  request,
+
+  /// Corrida encerrada (histórico "Concluídas"/"Canceladas"): sem ações.
+  history,
+}
+
+/// Tela de detalhes de uma rota disponível selecionada.
+/// Mostra o traçado no mapa, os dados do motorista/veículo e permite
+/// solicitar a carona ou tirar um print da tela.
+class RideDetailsScreen extends StatefulWidget {
+  const RideDetailsScreen({
+    super.key,
+    required this.ride,
+    this.passengers = 1,
+    this.mode = RideDetailsMode.offer,
+  });
+
+  final Ride ride;
+  final int passengers;
+  final RideDetailsMode mode;
+
+  @override
+  State<RideDetailsScreen> createState() => _RideDetailsScreenState();
+}
+
+class _RideDetailsScreenState extends State<RideDetailsScreen> {
+  final _rides = const RideRepository();
+  final _screenshotKey = GlobalKey();
+
+  List<LatLng> _routePoints = [];
+  DriverDetails _driver = const DriverDetails();
+  bool _requesting = false;
+
+  LatLng? get _origin => _latLng(widget.ride.originLat, widget.ride.originLng);
+  LatLng? get _destination =>
+      _latLng(widget.ride.destinationLat, widget.ride.destinationLng);
+
+  LatLng? _latLng(double? lat, double? lng) =>
+      (lat != null && lng != null) ? LatLng(lat, lng) : null;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadRoute();
+    _loadDriver();
+  }
+
+  /// Busca o traçado real no OSRM. Se falhar, liga origem e destino direto.
+  Future<void> _loadRoute() async {
+    final from = _origin;
+    final to = _destination;
+    if (from == null || to == null) return;
+    try {
+      final points = await RouteService.route(from, to);
+      if (mounted) setState(() => _routePoints = points);
+    } catch (_) {
+      if (mounted) setState(() => _routePoints = [from, to]);
+    }
+  }
+
+  /// RPC com SECURITY DEFINER (a RLS não libera ler outro usuário direto).
+  Future<void> _loadDriver() async {
+    try {
+      final details = await _rides.getDriverDetails(widget.ride.userId);
+      if (mounted) setState(() => _driver = details);
+    } catch (_) {
+      // Mantém os valores padrão caso a RPC não esteja aplicada no banco.
+    }
+  }
+
+  /// Captura o conteúdo da tela e abre a opção de compartilhar/salvar imagem.
+  Future<void> _takeScreenshot() async {
+    try {
+      final render = _screenshotKey.currentContext?.findRenderObject();
+      if (render is! RenderRepaintBoundary) return;
+
+      final image = await render.toImage(pixelRatio: 2.0);
+      final byteData = await image.toByteData(format: ui.ImageByteFormat.png);
+      if (byteData == null) return;
+
+      final dir = await getTemporaryDirectory();
+      final file = File(
+        '${dir.path}/unidrive_rota_${DateTime.now().millisecondsSinceEpoch}.png',
+      );
+      await file.writeAsBytes(byteData.buffer.asUint8List(), flush: true);
+
+      await SharePlus.instance.share(
+        ShareParams(
+          files: [XFile(file.path, mimeType: 'image/png')],
+          subject: 'Detalhes da rota UniDrive',
+        ),
+      );
+    } catch (_) {
+      if (mounted) _message('Não foi possível tirar o print da tela.');
+    }
+  }
+
+  String get _departureLabel {
+    final at = widget.ride.departsAt;
+    if (at == null) return 'a combinar';
+    return '${at.day.toString().padLeft(2, '0')}/'
+        '${at.month.toString().padLeft(2, '0')} às '
+        '${at.hour.toString().padLeft(2, '0')}:'
+        '${at.minute.toString().padLeft(2, '0')}';
+  }
+
+  Future<void> _requestRide() async {
+    setState(() => _requesting = true);
+    try {
+      await _rides.createRequest(
+        origin: widget.ride.origin,
+        destination: widget.ride.destination,
+        originLat: widget.ride.originLat,
+        originLng: widget.ride.originLng,
+        destinationLat: widget.ride.destinationLat,
+        destinationLng: widget.ride.destinationLng,
+        seats: widget.passengers,
+        price: widget.ride.price,
+      );
+      if (!mounted) return;
+
+      await NotificationDialog.show(
+        context,
+        icon: Icons.check_circle_outline,
+        iconColor: AppColors.colorGreen,
+        title: 'Solicitação enviada!',
+        message: 'O motorista da rota recebeu sua solicitação.',
+        actions: const [NotificationAction(label: 'OK')],
+      );
+      if (!mounted) return;
+      Navigator.of(context).popUntil((route) => route.isFirst);
+    } catch (_) {
+      if (mounted) _message('Não foi possível solicitar a carona.');
+    } finally {
+      if (mounted) setState(() => _requesting = false);
+    }
+  }
+
+  /// Pergunta ao passageiro se ele realmente quer cancelar a solicitação.
+  Future<void> _confirmCancelRequest() async {
+    await NotificationDialog.show(
+      context,
+      icon: Icons.help_outline,
+      iconColor: AppColors.colorRed,
+      title: 'Cancelar carona?',
+      message: 'Deseja cancelar esta carona?',
+      actions: [
+        const NotificationAction(label: 'Não', outlined: true),
+        NotificationAction(
+          label: 'Sim',
+          color: AppColors.colorRed,
+          onPressed: _cancelRequest,
+        ),
+      ],
+    );
+  }
+
+  /// Cancela a solicitação no banco e volta ao histórico.
+  Future<void> _cancelRequest() async {
+    final id = widget.ride.id;
+    if (id == null) {
+      _message('Não foi possível cancelar a carona.');
+      return;
+    }
+
+    setState(() => _requesting = true);
+    try {
+      await _rides.cancel(id);
+      if (!mounted) return;
+      await NotificationDialog.show(
+        context,
+        icon: Icons.check_circle_outline,
+        iconColor: AppColors.colorGreen,
+        title: 'Carona cancelada',
+        message: 'Sua solicitação foi cancelada.',
+        actions: const [NotificationAction(label: 'OK')],
+      );
+      if (!mounted) return;
+      Navigator.of(context).pop();
+    } catch (_) {
+      if (mounted) _message('Não foi possível cancelar a carona.');
+    } finally {
+      if (mounted) setState(() => _requesting = false);
+    }
+  }
+
+  void _message(String text) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final small = GoogleFonts.montserrat(
+      fontSize: 12,
+      color: AppColors.subtitle,
+    );
+    final value = GoogleFonts.montserrat(
+      fontSize: 15,
+      fontWeight: FontWeight.w600,
+      color: AppColors.text,
+    );
+
+    return Scaffold(
+      backgroundColor: Colors.white,
+      appBar: AppBar(
+        title: const Text('Detalhes da rota'),
+        backgroundColor: AppColors.colorPrimary,
+        foregroundColor: Colors.white,
+        actions: [
+          IconButton(
+            icon: const Icon(Icons.camera_alt),
+            tooltip: 'Tirar print da tela',
+            onPressed: _takeScreenshot,
+          ),
+        ],
+      ),
+      body: RepaintBoundary(
+        key: _screenshotKey,
+        child: SafeArea(
+          child: Column(
+            children: [
+              Expanded(
+                child: SingleChildScrollView(
+                  padding: const EdgeInsets.all(16),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      if (_origin != null && _destination != null)
+                        _buildMap()
+                      else
+                        Container(
+                          height: 96,
+                          alignment: Alignment.center,
+                          decoration: BoxDecoration(
+                            color: AppColors.colorTerciary,
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                          child: Text(
+                            'Mapa indisponível: coordenadas não informadas.',
+                            style: small,
+                            textAlign: TextAlign.center,
+                          ),
+                        ),
+                      const SizedBox(height: 16),
+                      _buildDriverCard(small, value),
+                      const SizedBox(height: 16),
+                      _detail('Origem', widget.ride.origin, value, small),
+                      _detail('Destino', widget.ride.destination, value, small),
+                      _detail('Saída', _departureLabel, value, small),
+                      _detail('Vagas', '${widget.ride.seats}', value, small),
+                      _detail(
+                        'Passageiros',
+                        '${widget.passengers}',
+                        value,
+                        small,
+                      ),
+                      _detail(
+                        'Valor por passageiro',
+                        formatBRL(widget.ride.price),
+                        value,
+                        small,
+                      ),
+                      if (widget.mode != RideDetailsMode.history) ...[
+                        const SizedBox(height: 8),
+                        _buildWarning(),
+                      ],
+                    ],
+                  ),
+                ),
+              ),
+              if (widget.mode != RideDetailsMode.history)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      if (widget.mode == RideDetailsMode.offer)
+                        WideButton(
+                          label: _requesting ? 'Enviando...' : 'Solicitar carona',
+                          color: AppColors.colorPrimary,
+                          centered: true,
+                          fontSize: 18,
+                          fontWeight: FontWeight.w600,
+                          onPressed: _requesting ? null : _requestRide,
+                        ),
+                      if (widget.mode == RideDetailsMode.offer)
+                        const SizedBox(height: 12),
+                      WideButton(
+                        label: 'Cancelar',
+                        color: AppColors.colorRed,
+                        centered: true,
+                        fontSize: 18,
+                        fontWeight: FontWeight.w600,
+                        onPressed: _requesting
+                            ? null
+                            : widget.mode == RideDetailsMode.request
+                                ? _confirmCancelRequest
+                                : () => Navigator.of(context).pop(),
+                      ),
+                    ],
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// Mapa com pinos na origem/destino e linha tracejada seguindo a rota.
+
+  Widget _buildMap() {
+    final from = _origin!;
+    final to = _destination!;
+    final line = _routePoints.isNotEmpty ? _routePoints : [from, to];
+
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(12),
+      child: SizedBox(
+        height: 220,
+        child: FlutterMap(
+          options: MapOptions(
+            backgroundColor: AppColors.mapBase,
+            // Enquadramento calculado uma única vez, com padding proporcional
+            // ao tamanho real deste mapa (evita fitCamera repetido).
+            initialCameraFit: CameraFit.bounds(
+              bounds: LatLngBounds.fromPoints([from, to]),
+              padding: const EdgeInsets.all(24),
+            ),
+            interactionOptions: const InteractionOptions(
+              flags: InteractiveFlag.all & ~InteractiveFlag.rotate,
+            ),
+          ),
+          children: [
+            TileLayer(
+              urlTemplate: MapConfig.tileUrl,
+              userAgentPackageName: MapConfig.userAgentPackage,
+            ),
+            PolylineLayer(
+              polylines: [
+                Polyline(
+                  points: line,
+                  strokeWidth: 4,
+                  color: AppColors.colorPrimary,
+                  pattern: StrokePattern.dashed(segments: [12, 8]),
+                ),
+              ],
+            ),
+            MarkerLayer(
+              markers: [
+                MapMarkers.pin(from, color: AppColors.colorGreen),
+                MapMarkers.pin(to, color: AppColors.colorRed),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildDriverCard(TextStyle small, TextStyle value) {
+    return Container(
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: AppColors.colorWhite,
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              const Icon(Icons.person, color: AppColors.colorPrimary),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text('Motorista', style: small),
+                    Text(_driver.driverName, style: value),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          const Divider(height: 20),
+          Row(
+            children: [
+              Expanded(
+                child: _detail(
+                  'Tipo de veículo',
+                  _driver.vehicleType,
+                  value,
+                  small,
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: _detail('Marca', _driver.brand, value, small),
+              ),
+            ],
+          ),
+          Row(
+            children: [
+              Expanded(child: _detail('Cor', _driver.color, value, small)),
+              const SizedBox(width: 12),
+              Expanded(
+                child: _detail('Ano', _driver.yearLabel, value, small),
+              ),
+              const SizedBox(width: 12),
+              Expanded(child: _detail('Placa', _driver.plate, value, small)),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildWarning() {
+    return Container(
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: const Color(0xFFFFF4E5),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: const Color(0xFFFFD58A)),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Icon(Icons.warning_amber_rounded,
+              color: Color(0xFFB26A00), size: 22),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              'Atenção: se você solicitar uma carona e não a usar, poderá '
+              'ficar impedido de solicitar uma nova carona. Use com consciência.',
+              style: GoogleFonts.montserrat(
+                fontSize: 11,
+                color: const Color(0xFF7A4A00),
+                height: 1.4,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _detail(
+    String label,
+    String text,
+    TextStyle valueStyle,
+    TextStyle labelStyle,
+  ) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 6),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(label, style: labelStyle),
+          const SizedBox(height: 2),
+          Text(text, style: valueStyle),
+        ],
+      ),
+    );
+  }
+}
