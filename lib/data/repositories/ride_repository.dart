@@ -18,6 +18,13 @@ class RideRepository {
     return id;
   }
 
+  /// Id do usuário autenticado, ou `null` quando não há sessão.
+  String? get currentUserId => _client.auth.currentUser?.id;
+
+  /// `true` quando a oferta foi criada pelo próprio usuário autenticado.
+  bool isOwnOffer(Ride ride) =>
+      ride.kind == 'offer' && ride.userId == currentUserId;
+
   /// Cria uma solicitação de carona e devolve o id gerado pelo banco.
   Future<String> createRequest({
     required String origin,
@@ -65,15 +72,24 @@ class RideRepository {
         .map((t) => 'origin.ilike.*$t*,destination.ilike.*$t*')
         .join(',');
 
-    final rows = await _client
+    final userId = currentUserId;
+    final query = _client
         .from('rides')
         .select()
         .eq('kind', 'offer')
         .eq('status', 'open')
-        .or(filter)
-        .order('created_at', ascending: false)
-        .limit(20);
-    return rows.map(Ride.fromMap).toList();
+        .or(filter);
+    final rows = userId == null
+        ? await query.order('created_at', ascending: false).limit(20)
+        : await query
+            .neq('user_id', userId)
+            .order('created_at', ascending: false)
+            .limit(20);
+    return rows
+        .map(Ride.fromMap)
+        .where(_isNotExpired)
+        .where((ride) => !isOwnOffer(ride))
+        .toList();
   }
 
   /// Remove caracteres especiais que quebrariam a expressão do PostgREST.
@@ -139,21 +155,45 @@ class RideRepository {
   }
 
   /// Caronas abertas oferecidas por outros motoristas (alimenta "Descubra").
+  ///
+  /// Ofertas com data/hora de partida já ultrapassada não podem mais ser
+  /// solicitadas e ficam de fora da listagem.
   Future<List<Ride>> listAvailable({int limit = 20}) async {
-    final rows = await _client
+    final userId = currentUserId;
+    final query = _client
         .from('rides')
         .select()
         .eq('kind', 'offer')
-        .eq('status', 'open')
-        .order('created_at', ascending: false)
-        .limit(limit);
-    return rows.map(Ride.fromMap).toList();
+        .eq('status', 'open');
+    final rows = userId == null
+        ? await query.order('created_at', ascending: false).limit(limit)
+        : await query
+            .neq('user_id', userId)
+            .order('created_at', ascending: false)
+            .limit(limit);
+    return rows
+        .map(Ride.fromMap)
+        .where(_isNotExpired)
+        .where((ride) => !isOwnOffer(ride))
+        .toList();
   }
+
+  bool _isNotExpired(Ride ride) =>
+      ride.departsAt == null || ride.departsAt!.isAfter(DateTime.now());
 
   Future<void> cancel(String id) async {
     await _client
         .from('rides')
         .update({'status': 'canceled'})
+        .eq('id', id)
+        .eq('user_id', _currentUserId);
+  }
+
+  /// Exclui uma carona do usuário (usado pelas caronas expiradas).
+  Future<void> delete(String id) async {
+    await _client
+        .from('rides')
+        .delete()
         .eq('id', id)
         .eq('user_id', _currentUserId);
   }

@@ -10,7 +10,7 @@ import 'package:share_plus/share_plus.dart';
 import '../models/admin_models.dart';
 
 /// Seções que podem ser exportadas.
-enum ReportSection { summary, status, routes, schedule, campus, reports }
+enum ReportSection { summary, status, routes, schedule }
 
 enum ExportFormat { csv, pdf }
 
@@ -83,9 +83,6 @@ class ReportExporter {
               formatPct(d.requests.cancelRate)],
             ['Taxa de cancelamento (caronas)', formatPct(d.rides.cancelRate)],
             ['Taxa de cancelamento (geral)', formatPct(d.cancellationRate)],
-            ['Denúncias', formatInt(d.reportsTotal)],
-            ['Reclamações', formatInt(d.complaintsTotal)],
-            ['Ocorrências por carona concluída', formatPct(d.incidentRate)],
           ]),
         ];
       case ReportSection.status:
@@ -161,51 +158,6 @@ class ReportExporter {
           ], [
             for (final b in d.timeBuckets)
               [b.label, formatInt(b.requests), formatInt(b.rides)],
-          ]),
-        ];
-      case ReportSection.campus:
-        return [
-          _ReportTable('Frequência por campus', [
-            'Campus',
-            'Solicitações',
-            'Caronas',
-            'Solicitações canceladas',
-            'Taxa de cancelamento',
-          ], [
-            for (final c in d.campuses)
-              [
-                c.campus,
-                formatInt(c.requests),
-                formatInt(c.rides),
-                formatInt(c.canceledRequests),
-                formatPct(c.cancelRate),
-              ],
-          ]),
-        ];
-      case ReportSection.reports:
-        final drivers = [...d.drivers]..sort((a, b) => b.rate.compareTo(a.rate));
-        return [
-          _ReportTable('Denúncias e reclamações por motorista', [
-            'Motorista',
-            'Caronas',
-            'Denúncias',
-            'Reclamações',
-            'Taxa de ocorrências',
-          ], [
-            for (final m in drivers)
-              [
-                m.name,
-                formatInt(m.rides),
-                formatInt(m.reports),
-                formatInt(m.complaints),
-                formatPct(m.rate),
-              ],
-          ]),
-          _ReportTable('Motivos de denúncias e reclamações', [
-            'Motivo',
-            'Quantidade',
-          ], [
-            for (final r in d.reasons) [r.label, formatInt(r.count)],
           ]),
         ];
     }

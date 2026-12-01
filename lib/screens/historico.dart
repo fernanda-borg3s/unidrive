@@ -1,7 +1,11 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
 
+import '../components/button/small_button.dart';
 import '../components/button/wide_button.dart';
+import '../components/notification.dart';
 import '../components/trip_details.dart'; // Trip e TripCard
 import '../data/models/ride.dart';
 import '../data/repositories/ride_repository.dart';
@@ -36,15 +40,18 @@ class _HistoricoState extends State<Historico>
     'Oferecidas',
     'Concluídas',
     'Canceladas',
+    'Expirados',
   ];
 
   final RideRepository _rides = const RideRepository();
   late final TabController _tabController;
+  Timer? _expiryTimer;
 
   List<Ride> _solicitadas = [];
   List<Ride> _oferecidas = [];
   List<Ride> _concluidas = [];
   List<Ride> _canceladas = [];
+  List<Ride> _expirados = [];
   final Map<String, DriverDetails> _drivers = {};
 
   bool _loading = true;
@@ -59,6 +66,7 @@ class _HistoricoState extends State<Historico>
 
   @override
   void dispose() {
+    _expiryTimer?.cancel();
     _tabController.dispose();
     super.dispose();
   }
@@ -102,11 +110,18 @@ class _HistoricoState extends State<Historico>
         _drivers
           ..clear()
           ..addAll(drivers);
-        _solicitadas = rides.where((r) => r.kind == 'request' && !_finished(r)).toList();
-        _oferecidas = rides.where((r) => r.kind == 'offer' && !_finished(r)).toList();
+        _solicitadas = rides
+            .where((r) =>
+                r.kind == 'request' && !_finished(r) && !_isExpired(r))
+            .toList();
+        _oferecidas = rides
+            .where((r) => r.kind == 'offer' && !_finished(r) && !_isExpired(r))
+            .toList();
         _concluidas = rides.where((r) => r.status == 'completed').toList();
         _canceladas = rides.where((r) => r.status == 'canceled').toList();
+        _expirados = rides.where(_isExpired).toList();
       });
+      _scheduleExpiryRefresh(rides);
     } catch (_) {
       if (!mounted) return;
       setState(() => _error = 'Não foi possível carregar o histórico.');
@@ -118,6 +133,33 @@ class _HistoricoState extends State<Historico>
   bool _finished(Ride ride) =>
       ride.status == 'completed' || ride.status == 'canceled';
 
+  /// Carona cuja data/hora de partida já passou (vai para "Expirados").
+  bool _isExpired(Ride ride) {
+    final at = ride.departsAt;
+    return !_finished(ride) && at != null && at.isBefore(DateTime.now());
+  }
+
+  /// Recarrega o histórico quando a próxima carona expirar, para que ela seja
+  /// movida automaticamente para "Expirados" sem precisar sair da tela.
+  void _scheduleExpiryRefresh(List<Ride> rides) {
+    _expiryTimer?.cancel();
+    final now = DateTime.now();
+    DateTime? next;
+    for (final ride in rides) {
+      if (_finished(ride)) continue;
+      final at = ride.departsAt;
+      if (at == null || !at.isAfter(now)) continue;
+      if (next == null || at.isBefore(next)) next = at;
+    }
+    if (next == null) return;
+    _expiryTimer = Timer(
+      next.difference(now) + const Duration(seconds: 1),
+      () {
+        if (mounted) _loadHistory(showLoader: false);
+      },
+    );
+  }
+
   DriverDetails _driverFor(Ride ride) {
     final driverId = ride.kind == 'offer' ? ride.userId : ride.driverId;
     if (driverId == null) return const DriverDetails();
@@ -125,12 +167,77 @@ class _HistoricoState extends State<Historico>
   }
 
   /// Abre os detalhes da carona com as ações adequadas ao histórico.
-  void _openDetails(Ride ride, RideDetailsMode mode) {
-    Navigator.of(context).push(
+  /// Se a carona for excluída na tela de detalhes, recarrega a lista.
+  Future<void> _openDetails(Ride ride, RideDetailsMode mode) async {
+    final deleted = await Navigator.of(context).push<bool>(
       MaterialPageRoute(
         builder: (_) => RideDetailsScreen(ride: ride, mode: mode),
       ),
     );
+    if (deleted != true || !mounted) return;
+    final id = ride.id;
+    if (id != null && id.startsWith('mock-')) {
+      setState(() => _expirados.removeWhere((r) => r.id == id));
+    } else {
+      _loadHistory(showLoader: false);
+    }
+  }
+
+  /// Confirma a exclusão definitiva de uma carona expirada.
+  Future<void> _confirmDelete(Ride ride) async {
+    await NotificationDialog.show(
+      context,
+      icon: Icons.delete_outline,
+      iconColor: AppColors.colorRed,
+      title: 'Excluir carona?',
+      message: 'Esta carona expirada será removida do seu histórico. '
+          'Essa ação não pode ser desfeita.',
+      actions: [
+        const NotificationAction(label: 'Não', outlined: true),
+        NotificationAction(
+          label: 'Excluir',
+          color: AppColors.colorRed,
+          onPressed: () => _deleteRide(ride),
+        ),
+      ],
+    );
+  }
+
+  Future<void> _deleteRide(Ride ride) async {
+    final id = ride.id;
+    if (id == null) {
+      _message('Não foi possível excluir a carona.');
+      return;
+    }
+
+    try {
+      // Dados de exemplo não existem no banco: remove apenas da tela.
+      if (!id.startsWith('mock-')) {
+        await _rides.delete(id);
+      }
+      if (!mounted) return;
+      await NotificationDialog.show(
+        context,
+        icon: Icons.check_circle_outline,
+        iconColor: AppColors.colorGreen,
+        title: 'Carona excluída',
+        message: 'A carona expirada foi removida do seu histórico.',
+        actions: const [NotificationAction(label: 'OK')],
+      );
+      if (!mounted) return;
+      if (id.startsWith('mock-')) {
+        setState(() => _expirados.removeWhere((r) => r.id == id));
+      } else {
+        _loadHistory(showLoader: false);
+      }
+    } catch (_) {
+      _message('Não foi possível excluir a carona.');
+    }
+  }
+
+  void _message(String text) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
   }
 
   /// Abre "Solicitar nova carona" levando apenas origem e destino.
@@ -211,6 +318,7 @@ class _HistoricoState extends State<Historico>
                             onAction: (ride) =>
                                 _openDetails(ride, RideDetailsMode.history),
                           ),
+                          _buildExpiredList(),
                         ],
                       ),
           ),
@@ -243,11 +351,14 @@ class _HistoricoState extends State<Historico>
           borderSide: BorderSide(color: AppColors.colorPrimary, width: 3),
           insets: EdgeInsets.symmetric(horizontal: 20),
         ),
+        isScrollable: true,
+        tabAlignment: TabAlignment.start,
         tabs: const [
           Tab(text: 'Solicitadas'),
           Tab(text: 'Oferecidas'),
           Tab(text: 'Concluídas'),
           Tab(text: 'Canceladas'),
+          Tab(text: 'Expirados'),
         ],
       ),
     );
@@ -287,7 +398,7 @@ class _HistoricoState extends State<Historico>
           for (final ride in rides)
             TripCard(
               trip: Trip(
-                title: '${ride.origin} → p/ ',
+                title: ride.origin,
                 location: ride.destination,
                 date: _dateLabel(ride.departsAt ?? ride.createdAt),
                 time: _timeLabel(ride.departsAt ?? ride.createdAt),
@@ -295,6 +406,26 @@ class _HistoricoState extends State<Historico>
               ),
               buttonLabel: buttonLabel,
               onCheck: () => onAction(ride),
+            ),
+        ],
+      ),
+    );
+  }
+
+  /// Lista das caronas expiradas: somente detalhes e exclusão.
+  Widget _buildExpiredList() {
+    return RefreshIndicator(
+      onRefresh: () => _loadHistory(showLoader: false),
+      child: ListView(
+        padding: const EdgeInsets.fromLTRB(20, 8, 20, 120),
+        children: [
+          if (_expirados.isEmpty) _emptyState('Nenhuma carona expirada.'),
+          for (final ride in _expirados)
+            _ExpiredRideCard(
+              ride: ride,
+              onDetails: () =>
+                  _openDetails(ride, RideDetailsMode.expired),
+              onDelete: () => _confirmDelete(ride),
             ),
         ],
       ),
@@ -390,6 +521,151 @@ class _HistoricoState extends State<Historico>
           departsAt: DateTime(2026, 10, 13, 12),
         ),
       ];
+}
+
+/// Cartão de uma carona expirada. Permite apenas conferir os detalhes ou
+/// excluir a carona — nada de cancelar, concluir ou solicitar novamente.
+class _ExpiredRideCard extends StatelessWidget {
+  const _ExpiredRideCard({
+    required this.ride,
+    required this.onDetails,
+    required this.onDelete,
+  });
+
+  final Ride ride;
+  final VoidCallback onDetails;
+  final VoidCallback onDelete;
+
+  @override
+  Widget build(BuildContext context) {
+    final at = ride.departsAt ?? ride.createdAt;
+    final small = GoogleFonts.montserrat(
+      fontSize: 12,
+      color: AppColors.subtitle,
+    );
+    final value = GoogleFonts.montserrat(
+      fontSize: 15,
+      fontWeight: FontWeight.w600,
+      color: AppColors.text,
+    );
+
+    return Container(
+      margin: const EdgeInsets.only(bottom: 14),
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: AppColors.border),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              const Icon(
+                Icons.event_busy,
+                size: 20,
+                color: AppColors.colorSecondary,
+              ),
+              const SizedBox(width: 6),
+              Text(
+                'Carona expirada',
+                style: GoogleFonts.montserrat(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w700,
+                  color: AppColors.colorSecondary,
+                ),
+              ),
+              const Spacer(),
+              Text(_dateLabel(at), style: small),
+            ],
+          ),
+          const SizedBox(height: 12),
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Icon(
+                Icons.trip_origin,
+                size: 16,
+                color: AppColors.colorGreen,
+              ),
+              const SizedBox(width: 8),
+              Expanded(child: Text(ride.origin, style: value)),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Icon(
+                Icons.location_on,
+                size: 16,
+                color: AppColors.colorRed,
+              ),
+              const SizedBox(width: 8),
+              Expanded(child: Text(ride.destination, style: value)),
+            ],
+          ),
+          const SizedBox(height: 10),
+          Row(
+            children: [
+              const Icon(
+                Icons.calendar_today,
+                size: 14,
+                color: AppColors.colorSecondary,
+              ),
+              const SizedBox(width: 6),
+              Text('${_dateLabel(at)}  ·  ${_timeLabel(at)}', style: small),
+              const Spacer(),
+              Text(
+                formatBRL(ride.price),
+                style: GoogleFonts.montserrat(
+                  fontSize: 14,
+                  fontWeight: FontWeight.w700,
+                  color: AppColors.colorSecondary,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 14),
+          Row(
+            children: [
+              Expanded(
+                child: SmallButton(
+                  label: 'Conferir',
+                  icon: Icons.visibility_outlined,
+                  onPressed: onDetails,
+                  radius: 24,
+                  height: 42,
+                  fontSize: 14,
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: SizedBox(
+                  height: 42,
+                  child: OutlinedButton.icon(
+                    onPressed: onDelete,
+                    icon: const Icon(Icons.delete_outline, size: 18),
+                    label: const Text('Excluir'),
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: AppColors.colorRed,
+                      side: const BorderSide(color: AppColors.colorRed),
+                      padding: const EdgeInsets.symmetric(horizontal: 8),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(24),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
 }
 
 /// Cartão de uma corrida concluída com origem, destino, data, hora, valor pago

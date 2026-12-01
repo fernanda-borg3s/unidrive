@@ -210,13 +210,9 @@ class _AdminDashboardState extends State<AdminDashboard> {
 
   List<Widget> _buildContent(DashboardData d) {
     final routes = [...d.routes]..sort((a, b) => b.total.compareTo(a.total));
-    final campuses = [...d.campuses]
-      ..sort((a, b) => b.requests.compareTo(a.requests));
-    final drivers = [...d.drivers]..sort((a, b) => b.rate.compareTo(a.rate));
-    final reasons = [...d.reasons]..sort((a, b) => b.count.compareTo(a.count));
     final bucket = d.peakBucket;
     final shift = d.peakShift;
-   
+
 
     return [
       // ---- Indicadores principais ----------------------------------------
@@ -243,31 +239,13 @@ class _AdminDashboardState extends State<AdminDashboard> {
         ],
       ),
       const SizedBox(height: 12),
-      Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Expanded(
-            child: KpiCard(
-              label: 'Taxa de cancelamento',
-              value: formatPct(d.cancellationRate),
-              icon: Icons.cancel_outlined,
-              color: AppColors.colorRed,
-              caption: 'Solic. ${formatPct(d.requests.cancelRate)} · '
-                  'Caronas ${formatPct(d.rides.cancelRate)}',
-            ),
-          ),
-          const SizedBox(width: 12),
-          Expanded(
-            child: KpiCard(
-              label: 'Taxa de ocorrências',
-              value: formatPct(d.incidentRate),
-              icon: Icons.report_outlined,
-              color: kNoMatchColor,
-              caption: '${formatInt(d.reportsTotal)} denúncias · '
-                  '${formatInt(d.complaintsTotal)} reclamações',
-            ),
-          ),
-        ],
+      KpiCard(
+        label: 'Taxa de cancelamento',
+        value: formatPct(d.cancellationRate),
+        icon: Icons.cancel_outlined,
+        color: AppColors.colorRed,
+        caption: 'Solic. ${formatPct(d.requests.cancelRate)} · '
+            'Caronas ${formatPct(d.rides.cancelRate)}',
       ),
       const SizedBox(height: 16),
 
@@ -385,94 +363,6 @@ class _AdminDashboardState extends State<AdminDashboard> {
         ),
       ),
 
-      // ---- Campus --------------------------------------------------------
-      DashboardSection(
-        title: 'Frequência por campus',
-        subtitle: 'Solicitações por campus e taxa de cancelamento',
-        onDownload: () => _export(ExportFormat.csv, section: ReportSection.campus),
-        child: BarListChart(
-          items: [
-            for (final c in campuses)
-              BarItem(
-                label: c.campus,
-                value: c.requests.toDouble(),
-                valueLabel: formatInt(c.requests),
-                subtitle: 'Caronas ${formatInt(c.rides)} · '
-                    'Cancelamento ${formatPct(c.cancelRate)}',
-              ),
-          ],
-        ),
-      ),
-
-      // ---- Denúncias e reclamações ---------------------------------------
-      DashboardSection(
-        title: 'Denúncias e reclamações',
-        subtitle: 'Ocorrências por carona concluída, por motorista',
-        onDownload: () =>
-            _export(ExportFormat.csv, section: ReportSection.reports),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: [
-                InfoChip(
-                  icon: Icons.flag_outlined,
-                  text: 'Denúncias: ${formatInt(d.reportsTotal)} '
-                      '(${formatPct(d.reportRate)})',
-                ),
-                InfoChip(
-                  icon: Icons.chat_bubble_outline,
-                  text: 'Reclamações: ${formatInt(d.complaintsTotal)} '
-                      '(${formatPct(d.complaintRate)})',
-                ),
-              ],
-            ),
-            const SizedBox(height: 16),
-            Text(
-              'Motivos mais frequentes',
-              style: GoogleFonts.montserrat(
-                fontSize: 13,
-                fontWeight: FontWeight.w600,
-                color: AppColors.text,
-              ),
-            ),
-            const SizedBox(height: 8),
-            BarListChart(
-              color: AppColors.colorRed,
-              items: [
-                for (final r in reasons)
-                  BarItem(
-                    label: r.label,
-                    value: r.count.toDouble(),
-                    valueLabel: formatInt(r.count),
-                  ),
-              ],
-            ),
-            const SizedBox(height: 8),
-            Text(
-              'Motoristas (maior taxa primeiro)',
-              style: GoogleFonts.montserrat(
-                fontSize: 13,
-                fontWeight: FontWeight.w600,
-                color: AppColors.text,
-              ),
-            ),
-            const SizedBox(height: 8),
-            DriverReportTable(drivers: drivers),
-            const SizedBox(height: 8),
-            Text(
-              'Taxa = (denúncias + reclamações) ÷ caronas do motorista. '
-              'Vermelho: ${formatPct(DashboardData.riskThreshold)} ou mais.',
-              style: GoogleFonts.montserrat(
-                fontSize: 10,
-                color: AppColors.subtitle,
-              ),
-            ),
-          ],
-        ),
-      ),
     ];
   }
 }

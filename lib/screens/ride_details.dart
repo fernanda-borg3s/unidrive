@@ -29,6 +29,9 @@ enum RideDetailsMode {
 
   /// Corrida encerrada (histórico "Concluídas"/"Canceladas"): sem ações.
   history,
+
+  /// Carona expirada (histórico "Expirados"): apenas detalhes e exclusão.
+  expired,
 }
 
 /// Tela de detalhes de uma rota disponível selecionada.
@@ -57,10 +60,20 @@ class _RideDetailsScreenState extends State<RideDetailsScreen> {
   List<LatLng> _routePoints = [];
   DriverDetails _driver = const DriverDetails();
   bool _requesting = false;
+  bool _deleting = false;
 
   LatLng? get _origin => _latLng(widget.ride.originLat, widget.ride.originLng);
   LatLng? get _destination =>
       _latLng(widget.ride.destinationLat, widget.ride.destinationLng);
+
+  /// Data/hora de partida já ultrapassada: a carona não aceita mais ações.
+  bool get _isExpired {
+    final at = widget.ride.departsAt;
+    return at != null && at.isBefore(DateTime.now());
+  }
+
+  /// O usuário autenticado é o motorista desta oferta.
+  bool get _isOwnOffer => _rides.isOwnOffer(widget.ride);
 
   LatLng? _latLng(double? lat, double? lng) =>
       (lat != null && lng != null) ? LatLng(lat, lng) : null;
@@ -132,6 +145,14 @@ class _RideDetailsScreenState extends State<RideDetailsScreen> {
   }
 
   Future<void> _requestRide() async {
+    if (_isOwnOffer) {
+      _message('Você não pode solicitar a própria carona.');
+      return;
+    }
+    if (_isExpired) {
+      _message('Esta carona expirou e não pode mais ser solicitada.');
+      return;
+    }
     setState(() => _requesting = true);
     try {
       await _rides.createRequest(
@@ -165,6 +186,10 @@ class _RideDetailsScreenState extends State<RideDetailsScreen> {
 
   /// Pergunta ao passageiro se ele realmente quer cancelar a solicitação.
   Future<void> _confirmCancelRequest() async {
+    if (_isExpired) {
+      _message('Esta carona expirou e só pode ser excluída pelo histórico.');
+      return;
+    }
     await NotificationDialog.show(
       context,
       icon: Icons.help_outline,
@@ -211,6 +236,55 @@ class _RideDetailsScreenState extends State<RideDetailsScreen> {
     }
   }
 
+  /// Confirma a exclusão definitiva de uma carona expirada.
+  Future<void> _confirmDelete() async {
+    await NotificationDialog.show(
+      context,
+      icon: Icons.delete_outline,
+      iconColor: AppColors.colorRed,
+      title: 'Excluir carona?',
+      message: 'Esta carona expirada será removida do seu histórico. '
+          'Essa ação não pode ser desfeita.',
+      actions: [
+        const NotificationAction(label: 'Não', outlined: true),
+        NotificationAction(
+          label: 'Excluir',
+          color: AppColors.colorRed,
+          onPressed: _deleteRide,
+        ),
+      ],
+    );
+  }
+
+  Future<void> _deleteRide() async {
+    final id = widget.ride.id;
+    if (id == null) {
+      _message('Não foi possível excluir a carona.');
+      return;
+    }
+
+    setState(() => _deleting = true);
+    try {
+      // Dados de exemplo não existem no banco.
+      if (!id.startsWith('mock-')) await _rides.delete(id);
+      if (!mounted) return;
+      await NotificationDialog.show(
+        context,
+        icon: Icons.check_circle_outline,
+        iconColor: AppColors.colorGreen,
+        title: 'Carona excluída',
+        message: 'A carona expirada foi removida do seu histórico.',
+        actions: const [NotificationAction(label: 'OK')],
+      );
+      if (!mounted) return;
+      Navigator.of(context).pop(true);
+    } catch (_) {
+      if (mounted) _message('Não foi possível excluir a carona.');
+    } finally {
+      if (mounted) setState(() => _deleting = false);
+    }
+  }
+
   void _message(String text) {
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
@@ -227,6 +301,9 @@ class _RideDetailsScreenState extends State<RideDetailsScreen> {
       fontWeight: FontWeight.w600,
       color: AppColors.text,
     );
+    // Carona expirada: nenhuma ação além de conferir os detalhes/excluir.
+    final expired = widget.mode == RideDetailsMode.expired || _isExpired;
+    final ownOffer = _isOwnOffer && widget.mode == RideDetailsMode.offer;
 
     return Scaffold(
       backgroundColor: Colors.white,
@@ -288,7 +365,16 @@ class _RideDetailsScreenState extends State<RideDetailsScreen> {
                         value,
                         small,
                       ),
-                      if (widget.mode != RideDetailsMode.history) ...[
+                      if (!expired && ownOffer) ...[
+                        const SizedBox(height: 8),
+                        _buildWarning(
+                          icon: Icons.info_outline,
+                          message: 'Esta carona foi oferecida por você. '
+                              'Não é possível solicitar a própria carona.',
+                        ),
+                      ] else if (!expired &&
+                          (widget.mode == RideDetailsMode.offer ||
+                              widget.mode == RideDetailsMode.request)) ...[
                         const SizedBox(height: 8),
                         _buildWarning(),
                       ],
@@ -296,13 +382,25 @@ class _RideDetailsScreenState extends State<RideDetailsScreen> {
                   ),
                 ),
               ),
-              if (widget.mode != RideDetailsMode.history)
+              if (expired)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
+                  child: WideButton(
+                    label: _deleting ? 'Excluindo...' : 'Excluir carona',
+                    color: AppColors.colorRed,
+                    centered: true,
+                    fontSize: 18,
+                    fontWeight: FontWeight.w600,
+                    onPressed: _deleting ? null : _confirmDelete,
+                  ),
+                )
+              else if (widget.mode != RideDetailsMode.history)
                 Padding(
                   padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      if (widget.mode == RideDetailsMode.offer)
+                      if (widget.mode == RideDetailsMode.offer && !ownOffer)
                         WideButton(
                           label: _requesting ? 'Enviando...' : 'Solicitar carona',
                           color: AppColors.colorPrimary,
@@ -311,7 +409,7 @@ class _RideDetailsScreenState extends State<RideDetailsScreen> {
                           fontWeight: FontWeight.w600,
                           onPressed: _requesting ? null : _requestRide,
                         ),
-                      if (widget.mode == RideDetailsMode.offer)
+                      if (widget.mode == RideDetailsMode.offer && !ownOffer)
                         const SizedBox(height: 12),
                       WideButton(
                         label: 'Cancelar',
@@ -444,7 +542,12 @@ class _RideDetailsScreenState extends State<RideDetailsScreen> {
     );
   }
 
-  Widget _buildWarning() {
+  Widget _buildWarning({
+    IconData icon = Icons.warning_amber_rounded,
+    String message = 'Atenção: se você solicitar uma carona e não a usar, '
+        'poderá ficar impedido de solicitar uma nova carona. Use com '
+        'consciência.',
+  }) {
     return Container(
       padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
@@ -455,13 +558,11 @@ class _RideDetailsScreenState extends State<RideDetailsScreen> {
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          const Icon(Icons.warning_amber_rounded,
-              color: Color(0xFFB26A00), size: 22),
+          Icon(icon, color: const Color(0xFFB26A00), size: 22),
           const SizedBox(width: 8),
           Expanded(
             child: Text(
-              'Atenção: se você solicitar uma carona e não a usar, poderá '
-              'ficar impedido de solicitar uma nova carona. Use com consciência.',
+              message,
               style: GoogleFonts.montserrat(
                 fontSize: 11,
                 color: const Color(0xFF7A4A00),

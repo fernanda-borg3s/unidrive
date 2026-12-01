@@ -37,7 +37,7 @@ class DashboardFilter {
   static const shiftOptions = ['Todos', 'Matutino', 'Vespertino', 'Noturno'];
 
   // TODO(API): carregar a lista de campi do backend.
-  static const campusOptions = ['Todos', 'Guará', 'Asa Norte', 'Taguatinga'];
+  static const campusOptions = ['Todos', 'Ceilândia', 'Lago Norte'];
 
   final String periodLabel; // "7 dias", "30 dias", "90 dias" ou "Personalizado"
   final DateTimeRange period;
